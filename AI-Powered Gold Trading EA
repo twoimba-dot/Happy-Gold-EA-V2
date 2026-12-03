@@ -1,0 +1,315 @@
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.8,<3.0
+
+"""
+Happy Gold EA V2 - starter API bridge
+This is a bridge scaffold. It does not place trades by itself; the MT5 EA must
+poll the MT5 endpoints and execute/acknowledge commands on the trading terminal.
+"""
+import os
+import json
+import sqlite3
+import secrets
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+
+APP_NAME = "Happy Gold EA V2 Bridge"
+DB_PATH = os.getenv("DB_PATH", "happy_gold.db")
+DASHBOARD_API_KEY = os.getenv("DASHBOARD_API_KEY", "")
+MT5_API_KEY = os.getenv("MT5_API_KEY", "")
+
+app = FastAPI(title=APP_NAME, version="2.0.0")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS account_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS commands (
+                id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                result TEXT
+            )
+        """)
+
+
+@app.on_event("startup")
+def startup():
+    init_db()
+
+
+def require_dashboard(x_api_key: Optional[str]):
+    if not DASHBOARD_API_KEY:
+        raise HTTPException(503, "Server is not configured: DASHBOARD_API_KEY is missing")
+    if not x_api_key or not secrets.compare_digest(x_api_key, DASHBOARD_API_KEY):
+        raise HTTPException(401, "Invalid dashboard API key")
+
+
+def require_mt5(x_mt5_key: Optional[str]):
+    if not MT5_API_KEY:
+        raise HTTPException(503, "Server is not configured: MT5_API_KEY is missing")
+    if not x_mt5_key or not secrets.compare_digest(x_mt5_key, MT5_API_KEY):
+        raise HTTPException(401, "Invalid MT5 API key")
+
+
+class CommandIn(BaseModel):
+    action: str = Field(pattern="^(START|STOP|CLOSE_ALL|BUY|SELL|UPDATE_SETTINGS)$")
+    symbol: Optional[str] = Field(default=None, max_length=40)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
+class HeartbeatIn(BaseModel):
+    account: Optional[str] = None
+    broker: Optional[str] = None
+    mode: Optional[str] = None
+    symbol: Optional[str] = None
+    balance: Optional[float] = None
+    equity: Optional[float] = None
+    connected: bool = True
+    ea_version: Optional[str] = None
+
+
+class MarketIn(BaseModel):
+    symbol: str
+    bid: float
+    ask: float
+    spread_points: Optional[float] = None
+    timeframe: Optional[str] = None
+    candle_data: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AckIn(BaseModel):
+    command_id: str
+    status: str = Field(pattern="^(completed|failed|rejected)$")
+    message: Optional[str] = None
+
+
+@app.get("/")
+def root():
+    return {"name": APP_NAME, "version": "2.0.0", "health": "/health"}
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "time": utc_now()}
+
+
+@app.get("/api/status")
+def dashboard_status(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
+    require_dashboard(x_api_key)
+    with db() as conn:
+        row = conn.execute("SELECT payload, updated_at FROM account_state WHERE id=1").fetchone()
+        recent = conn.execute(
+            "SELECT id, payload, status, created_at, updated_at, result "
+            "FROM commands ORDER BY created_at DESC LIMIT 20"
+        ).fetchall()
+    state = json.loads(row["payload"]) if row else {"connected": False, "message": "Waiting for MT5 EA"}
+    return {
+        "account": state,
+        "account_updated_at": row["updated_at"] if row else None,
+        "commands": [dict(r) | {"payload": json.loads(r["payload"])} for r in recent],
+    }
+
+
+@app.post("/api/command")
+def dashboard_command(
+    body: CommandIn,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")
+):
+    require_dashboard(x_api_key)
+    command_id = secrets.token_urlsafe(18)
+    now = utc_now()
+    payload = body.model_dump()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO commands(id,payload,status,created_at,updated_at) VALUES(?,?,?,?,?)",
+            (command_id, json.dumps(payload), "queued", now, now)
+        )
+    return {"ok": True, "command_id": command_id, "status": "queued"}
+
+
+@app.get("/api/mt5/command")
+def mt5_next_command(x_mt5_key: Optional[str] = Header(default=None, alias="X-MT5-Key")):
+    require_mt5(x_mt5_key)
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id,payload FROM commands WHERE status='queued' ORDER BY created_at LIMIT 1"
+        ).fetchone()
+        if not row:
+            return {"command": None}
+        now = utc_now()
+        conn.execute("UPDATE commands SET status='delivered', updated_at=? WHERE id=?", (now, row["id"]))
+    return {"command": {"id": row["id"], **json.loads(row["payload"])}}
+
+
+@app.post("/api/mt5/ack")
+def mt5_ack(
+    body: AckIn,
+    x_mt5_key: Optional[str] = Header(default=None, alias="X-MT5-Key")
+):
+    require_mt5(x_mt5_key)
+    now = utc_now()
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE commands SET status=?, updated_at=?, result=? WHERE id=?",
+            (body.status, now, body.message, body.command_id)
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Command not found")
+    return {"ok": True, "command_id": body.command_id, "status": body.status}
+
+
+@app.post("/api/mt5/heartbeat")
+def mt5_heartbeat(
+    body: HeartbeatIn,
+    x_mt5_key: Optional[str] = Header(default=None, alias="X-MT5-Key")
+):
+    require_mt5(x_mt5_key)
+    state = body.model_dump()
+    state["connected"] = True
+    state["last_seen"] = utc_now()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO account_state(id,payload,updated_at) VALUES(1,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+            (json.dumps(state), utc_now())
+        )
+    return {"ok": True}
+
+
+@app.post("/api/mt5/market")
+def mt5_market(
+    body: MarketIn,
+    x_mt5_key: Optional[str] = Header(default=None, alias="X-MT5-Key")
+):
+    require_mt5(x_mt5_key)
+    with db() as conn:
+        row = conn.execute("SELECT payload FROM account_state WHERE id=1").fetchone()
+        state = json.loads(row["payload"]) if row else {"connected": True}
+        state["market"] = body.model_dump()
+        state["market_received_at"] = utc_now()
+        conn.execute(
+            "INSERT INTO account_state(id,payload,updated_at) VALUES(1,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+            (json.dumps(state), utc_now())
+        )
+    return {"ok": True}
+
+
+@app.get("/api/ai/scan")
+def ai_scan(
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")
+):
+    require_dashboard(x_api_key)
+    # Safe placeholder: no AI decision is fabricated. Connect a chosen AI provider
+    # and validate its structured output before enabling any automated signal.
+    with db() as conn:
+        row = conn.execute("SELECT payload FROM account_state WHERE id=1").fetchone()
+    if not row:
+        return {"decision": "WAIT", "reason": "No MT5 market data received"}
+    state = json.loads(row["payload"])
+    market = state.get("market")
+    if not market:
+        return {"decision": "WAIT", "reason": "No current market data received"}
+    return {
+        "decision": "WAIT",
+        "reason": "AI provider is not configured in this starter bridge. No trade signal issued.",
+        "symbol": market.get("symbol"),
+        "market_received_at": state.get("market_received_at")
+    }
+
+# Happy Gold EA V2 — GitHub deployment files
+
+This folder contains the three starter files for deploying the Python API bridge:
+- `server.py`
+- `requirements.txt`
+- `README.md`
+
+## 1. Create the GitHub repository
+
+1. Sign in at https://github.com
+2. Create a new repository named `Happy-Gold-EA-V2`.
+3. Choose **Public** or **Private**. Private is preferable if you do not want the source code visible to everyone.
+4. Add these three files to the repository and commit the changes.
+
+## 2. Deploy on Render
+
+1. Sign in at https://render.com and connect your GitHub account.
+2. Choose **New +** → **Web Service** and select `Happy-Gold-EA-V2`.
+3. Runtime: **Python**.
+4. Build command: `pip install -r requirements.txt`
+5. Start command: `uvicorn server:app --host 0.0.0.0 --port $PORT`
+6. Add environment variables:
+   - `DASHBOARD_API_KEY` — create a long random secret for the dashboard.
+   - `MT5_API_KEY` — create a different long random secret for the MT5 EA.
+   - `DB_PATH` — set to `/var/data/happy_gold.db` if you attach a persistent disk mounted at `/var/data`.
+7. Deploy. Render will show the real HTTPS service URL when deployment succeeds.
+
+Do not use an example URL. Use the actual URL shown by your Render service.
+
+## 3. Generate two API keys
+
+On a computer with Python installed, run this command twice to create two different keys:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Put the first result in Render as `DASHBOARD_API_KEY` and the second as `MT5_API_KEY`.
+Do not paste either secret into public GitHub files, screenshots, or chats.
+
+## 4. API routes in this starter bridge
+
+- `GET /health` — public health check.
+- `GET /api/status` — dashboard status; header `X-API-Key`.
+- `POST /api/command` — queue a dashboard command; header `X-API-Key`.
+- `GET /api/mt5/command` — EA polls for queued commands; header `X-MT5-Key`.
+- `POST /api/mt5/ack` — EA acknowledges command; header `X-MT5-Key`.
+- `POST /api/mt5/heartbeat` — EA account heartbeat; header `X-MT5-Key`.
+- `POST /api/mt5/market` — EA sends market data; header `X-MT5-Key`.
+- `GET /api/ai/scan` — returns WAIT until a real AI provider and validated analysis are integrated.
+
+## Important limitations and safety
+
+This is a **starter bridge**, not a complete or production-certified trading system.
+It does not place trades itself. The MT5 Expert Advisor must be separately programmed
+to authenticate, poll, execute commands safely, send heartbeat/market data, and
+acknowledge each command. The Android/HTML dashboard must call the endpoints above
+using the matching headers and JSON formats.
+
+Before using a live account:
+- Test on a demo account first.
+- Add and test command expiry/retry, duplicate-command protection, account isolation,
+  input validation, logging, and secure deployment controls.
+- Enforce position sizing, stop-loss, daily-loss limits, and a hard risk cap inside
+  the MT5 EA itself; never rely only on dashboard settings.
+- Add the Render service domain to MT5: Tools → Options → Expert Advisors →
+  Allow WebRequest for listed URL.
+- Keep the MT5 terminal or VPS running and connected to the broker.
+- Confirm the broker's exact gold symbol (for example, XAUUSD may have a suffix).
+
+No win rate or profit is guaranteed. Do not connect to a live account until the
+full EA-to-bridge-to-dashboard integration has been implemented and demo-tested.
